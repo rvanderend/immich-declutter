@@ -23,13 +23,15 @@ from zoneinfo import ZoneInfo
 import requests
 
 import rules
-from immich import Immich, NotFound
+from immich import Immich, NoThumbnail, NotFound
 from ml import Clip
 from state import State
 
 LOG = logging.getLogger("immich-declutter")
 PUSHOVER_URL = "https://api.pushover.net/1/messages.json"
 VISIBLE = ("timeline", "archive")
+NO_THUMBNAIL = "no thumbnail"
+THUMBNAIL_ALERT = 3  # this many new assets without a thumbnail: something is wrong in Immich
 
 DEFAULT_ALBUMS = {
     rules.MEMES: "🧹 Memes & web images",
@@ -136,9 +138,10 @@ class Notifier:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
 
-    def pushover(self, title: str, message: str, url: str = "") -> None:
+    def pushover(self, title: str, message: str, url: str = "") -> bool:
+        """False if sending failed (so the caller can try again next time)."""
         if not (self.cfg.pushover_token and self.cfg.pushover_user):
-            return
+            return True
         data = {"token": self.cfg.pushover_token, "user": self.cfg.pushover_user, "title": title, "message": message}
         if url:
             data |= {"url": url, "url_title": "Open Immich albums"}
@@ -146,6 +149,8 @@ class Notifier:
             requests.post(PUSHOVER_URL, data=data, timeout=15).raise_for_status()
         except requests.RequestException as exc:
             LOG.warning("Pushover failed: %s", exc)
+            return False
+        return True
 
     def heartbeat(self, ok: bool, message: str) -> None:
         if not self.cfg.uptime_kuma_push_url:
@@ -164,6 +169,7 @@ class RunResult:
     kept: int = 0
     deleted: int = 0
     failed: int = 0
+    no_thumbnail: int = 0  # part of failed
 
     def summary(self, albums: dict[str, str]) -> str:
         parts = [f"{albums[c]}: {n}" for c, n in self.new.items() if n]
@@ -311,6 +317,8 @@ class Declutter:
                 return asset, *self.analyse(asset), None
             except NotFound:
                 return asset, None, "", "gone"
+            except NoThumbnail:
+                return asset, None, "", NO_THUMBNAIL
             except Exception as exc:  # network/ML error: retry next run
                 return asset, None, "", f"{type(exc).__name__}: {exc}"
 
@@ -322,6 +330,7 @@ class Declutter:
                         self.state.set(asset["id"], "deleted")
                 elif error:
                     result.failed += 1
+                    result.no_thumbnail += error == NO_THUMBNAIL
                     LOG.warning("%s: %s", asset.get("originalFileName"), error)
                     if not self.cfg.dry_run:
                         self.state.fail(asset["id"], error)
@@ -349,6 +358,20 @@ def next_run(now: datetime, run_at: str) -> datetime:
     hh, mm = map(int, run_at.split(":"))
     target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
     return target if target > now else target + timedelta(days=1)
+
+
+def alert_thumbnails(state: State, result: RunResult, notifier: Notifier) -> None:
+    """Once per incident, not every night while the assets are being retried."""
+    alerted = state.get_meta("thumbnail_alert") == "1"
+    if result.no_thumbnail >= THUMBNAIL_ALERT and not alerted:
+        if notifier.pushover(
+            "immich-declutter: thumbnails missing in Immich",
+            f"Immich has no thumbnail for {result.no_thumbnail} new photos or videos. "
+            "Thumbnail generation may be failing; check the Immich log.",
+        ):
+            state.set_meta("thumbnail_alert", "1")
+    elif alerted and result.no_thumbnail < THUMBNAIL_ALERT:
+        state.set_meta("thumbnail_alert", "0")
 
 
 def main() -> None:
@@ -419,6 +442,8 @@ def main() -> None:
                 )
             elif failing:
                 notifier.pushover("immich-declutter: recovered", summary)
+            if not cfg.dry_run:
+                alert_thumbnails(state, result, notifier)
             failing = False
         if args.once:
             return

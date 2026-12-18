@@ -1,8 +1,8 @@
 import numpy as np
 
 import rules
-from declutter import Config, Declutter
-from immich import NotFound
+from declutter import Config, Declutter, alert_thumbnails
+from immich import NoThumbnail, NotFound
 from state import State
 
 
@@ -118,3 +118,33 @@ def test_failed_album_flush_rolls_back_state(tmp_path, monkeypatch):
     r = d.run()
     assert (r.kept, r.new[rules.MEMES]) == (0, 1)
     assert immich.album_members[cfg.albums[rules.MEMES]] == {"meme1"}
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.titles = []
+
+    def pushover(self, title, message, url=""):
+        self.titles.append(title)
+        return True
+
+
+def test_missing_thumbnails_are_retried_and_reported_once(tmp_path, monkeypatch):
+    d, immich, cfg = make(tmp_path, monkeypatch, [asset(f"meme{i}") for i in range(3)])
+    real = immich.thumbnail
+
+    def none_yet(asset_id):
+        raise NoThumbnail(asset_id)
+
+    immich.thumbnail = none_yet
+    note = FakeNotifier()
+    for _ in range(2):
+        r = d.run()
+        assert (r.no_thumbnail, r.deleted) == (3, 0)
+        alert_thumbnails(d.state, r, note)
+    assert note.titles == ["immich-declutter: thumbnails missing in Immich"]
+
+    immich.thumbnail = real
+    r = d.run()
+    alert_thumbnails(d.state, r, note)
+    assert r.new[rules.MEMES] == 3 and d.state.get_meta("thumbnail_alert") == "0"

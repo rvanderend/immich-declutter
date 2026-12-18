@@ -63,7 +63,7 @@ docker compose run --rm immich-declutter python declutter.py --once --dry-run
 - **What it evaluates:** everything added to Immich (`createdAt`) since the previous run that is at least `MIN_AGE_HOURS` old. That delay gives Immich time to finish thumbnails and OCR.
 - **First run:** starts from "now". Set `FULL_SCAN=true` to evaluate your whole library instead. Assets that were already evaluated are skipped, so after the first full pass a full scan is cheap. Expect roughly 1–2 hours per 100k photos for that first pass, depending on your ML hardware.
 - **State:** kept in `/data/declutter.db` (SQLite). For each asset it records one of: not a candidate, proposed, kept, deleted, or retry.
-- **Failures:** assets that fail, for example because no thumbnail exists yet, are retried on later runs, up to `MAX_FAILURES` times.
+- **Failures:** assets that fail, for example because no thumbnail exists yet, are retried on later runs, up to `MAX_FAILURES` times. If three or more new assets have no thumbnail you get one notification, because thumbnail generation in Immich may be failing.
 
 ### Manual commands
 
